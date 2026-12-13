@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>SIC Escrow — Read-Only Task Board (Base Mainnet)</title>
+  <style>
+    :root { --bg:#070b14; --card:#0f172a; --border:#1e293b; --text:#e2e8f0; --muted:#94a3b8; --accent:#38bdf8; --green:#10b981; --amber:#f59e0b; --red:#ef4444; }
+    * { box-sizing:border-box; }
+    body { margin:0; font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace; background:var(--bg); color:var(--text); }
+    header, main { max-width:1220px; margin:0 auto; padding:16px; }
+    .bar { display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:space-between; background:var(--card); border:1px solid var(--border); border-radius:8px; padding:12px 16px; margin-bottom:14px; }
+    h1 { font-size:16px; margin:0; color:var(--accent); }
+    .meta { font-size:12px; color:var(--muted); margin-top:4px; }
+    a { color:var(--accent); text-decoration:none; } a:hover { text-decoration:underline; }
+    input, button { background:#050912; color:var(--text); border:1px solid var(--border); border-radius:6px; padding:7px 10px; font-family:inherit; font-size:12px; }
+    button { cursor:pointer; font-weight:700; } button.active { background:var(--accent); color:#050912; border-color:var(--accent); }
+    .grid { display:grid; gap:12px; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:14px; }
+    .card.open { border-color:var(--green); box-shadow:0 0 0 1px rgba(16,185,129,.25); }
+    .row-top { display:flex; flex-wrap:wrap; justify-content:space-between; gap:8px; align-items:center; margin-bottom:10px; }
+    .badge { padding:3px 8px; border-radius:999px; font-size:11px; font-weight:700; text-transform:uppercase; }
+    .st-Open { background:rgba(16,185,129,.18); color:#34d399; border:1px solid #10b981; }
+    .st-Assigned,.st-Submitted { background:rgba(245,158,11,.18); color:#fbbf24; border:1px solid #f59e0b; }
+    .st-Accepted,.st-Finalized,.st-Resolved { background:rgba(56,189,248,.16); color:#7dd3fc; border:1px solid #38bdf8; }
+    .st-Disputed,.st-Refunded,.st-Cancelled { background:rgba(239,68,68,.16); color:#fca5a5; border:1px solid #ef4444; }
+    .kv { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:8px; font-size:12px; }
+    .k { color:var(--muted); font-size:11px; }
+    .err { background:rgba(239,68,68,.15); border:1px solid var(--red); color:#fecaca; padding:12px; border-radius:8px; margin-bottom:12px; font-size:12px; }
+  </style>
+</head>
+<body>
+<header>
+  <div class="bar">
+    <div>
+      <h1>SIC ESCROW // BASE MAINNET TASK BOARD (READ-ONLY)</h1>
+      <div class="meta" id="contractMeta">Contract: 0x6a156bb17046cb941b79ac7691b242163f98a472 | Version: loading...</div>
+    </div>
+    <div style="display:flex;gap:6px;flex-wrap:wrap;">
+      <input id="rpcInput" size="34" placeholder="Custom Base RPC URL" />
+      <button id="reloadBtn">Reload</button>
+    </div>
+  </div>
+  <div class="bar" id="filters">
+    <div style="display:flex;gap:6px;flex-wrap:wrap;" id="filterBtns"></div>
+    <div class="meta" id="statusLine">Connecting to Base Mainnet...</div>
+  </div>
+</header>
+<main>
+  <div id="errorBox" class="err" style="display:none;"></div>
+  <div class="grid" id="taskList"></div>
+</main>
+<script>
+const CONTRACT = "0x6a156bb17046cb941b79ac7691b242163f98a472";
+const D = ".";
+const RPCS = ["https://mainnet" + D + "base" + D + "org", "https://base-rpc" + D + "publicnode" + D + "com", "https://1rpc" + D + "io/base"];
+const SCAN = "https://basescan" + D + "org";
+const STATUS_NAMES = ["None", "Open", "Assigned", "Submitted", "Disputed", "Accepted", "Refunded", "Resolved", "Cancelled"];
+const SEL = { VERSION: "0xffa1ad74", nextTaskId: "0xfdc3d8d7", getTask: "0x1d65e77e" };
+
+const qsRpc = new URLSearchParams(location.search).get("rpc");
+const rpcInput = document.getElementById("rpcInput");
+rpcInput.value = qsRpc || RPCS[0];
+let activeFilter = "ALL", cachedTasks = [];
+
+const encUint = (n) => BigInt(n).toString(16).padStart(64, "0");
+const decUint = (hex, w) => BigInt("0x" + hex.slice(2 + w * 64, 2 + (w + 1) * 64));
+const decAddr = (hex, w) => "0x" + hex.slice(2 + w * 64 + 24, 2 + (w + 1) * 64);
+const decB32  = (hex, w) => "0x" + hex.slice(2 + w * 64, 2 + (w + 1) * 64);
+const fmtUsdc = (u) => (Number(u) / 1e6).toFixed(2) + " USDC";
+const shortH  = (h) => h ? h.slice(0, 8) + "…" + h.slice(-6) : "—";
+
+function relTime(sec) {
+  const diff = Number(sec) - Math.floor(Date.now() / 1000);
+  const abs = Math.abs(diff), d = Math.floor(abs / 86400), h = Math.floor((abs % 86400) / 3600), m = Math.floor((abs % 3600) / 60);
+  const s = d > 0 ? `${d}d ${h}h` : (h > 0 ? `${h}h ${m}m` : `${m}m`);
+  return diff >= 0 ? `in ${s}` : `${s} ago`;
+}
+
+function decString(hex) {
+  if (!hex || hex.length < 130) return "SICEscrow";
+  const len = Number(decUint(hex, 1));
+  const raw = hex.slice(130, 130 + len * 2);
+  let out = "";
+  for (let i = 0; i < raw.length; i += 2) out += String.fromCharCode(parseInt(raw.slice(i, i + 2), 16));
+  return out || "SICEscrow";
+}
+
+async function rpcBatch(endpoints, calls) {
+  let lastErr = "RPC unavailable";
+  for (const url of endpoints) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const ctrl = new AbortController();
+        const t = setTimeout(() => ctrl.abort(), 12000);
+        const body = calls.map((c, i) => ({ jsonrpc: "2.0", id: i + 1, method: c.method, params: c.params }));
+        const res = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal: ctrl.signal });
+        clearTimeout(t);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const json = await res.json();
+        const arr = Array.isArray(json) ? json.sort((a, b) => a.id - b.id) : [json];
+        if (arr.some(x => x.error)) throw new Error(arr.find(x => x.error).error.message);
+        return { url, results: arr.map(x => x.result) };
+      } catch (e) {
+        lastErr = `${url}: ${e.message}`;
+        await new Promise(r => setTimeout(r, 400 * (attempt + 1)));
+      }
+    }
+  }
+  throw new Error(lastErr);
+}
+function render() {
+  const list = document.getElementById("taskList"), btns = document.getElementById("filterBtns");
+  const counts = { ALL: cachedTasks.length };
+  for (const st of STATUS_NAMES) counts[st] = cachedTasks.filter(t => t.status === st).length;
+  btns.innerHTML = ["ALL", ...STATUS_NAMES].filter(k => k === "ALL" || counts[k] > 0).map(k =>
+    `<button class="${activeFilter === k ? "active" : ""}" onclick="setFilter('${k}')">${k} (${counts[k]})</button>`
+  ).join("");
+  const shown = activeFilter === "ALL" ? cachedTasks : cachedTasks.filter(t => t.status === activeFilter);
+  if (!shown.length) { list.innerHTML = `<div class="card">No tasks match filter "${activeFilter}".</div>`; return; }
+  list.innerHTML = shown.map(t => {
+    const utc = t.deadline > 0 ? new Date(Number(t.deadline) * 1000).toISOString().replace(".000Z", "Z") : "None";
+    const rel = t.deadline > 0 ? relTime(t.deadline) : "—";
+    const amt = t.amount > 0n ? `${fmtUsdc(t.amount)} (locked)` : `0.00 USDC (${t.status.toLowerCase()})`;
+    return `<div class="card ${t.status === "Open" ? "open" : ""}">
+      <div class="row-top"><div><strong>Task #${t.id}</strong> &nbsp;<span class="badge st-${t.status}">${t.status}</span></div>
+      <div><strong>${amt}</strong> &nbsp;|&nbsp; <a href="${SCAN}/address/${CONTRACT}#readContract" target="_blank" rel="noreferrer">BaseScan</a></div></div>
+      <div class="kv">
+        <div><div class="k">DEADLINE</div>${utc} (${rel})</div>
+        <div><div class="k">POSTER</div><a href="${SCAN}/address/${t.poster}" target="_blank" rel="noreferrer">${shortH(t.poster)}</a></div>
+        <div><div class="k">WORKER</div>${t.worker === "0x0000000000000000000000000000000000000000" ? "Unassigned" : `<a href="${SCAN}/address/${t.worker}" target="_blank" rel="noreferrer">${shortH(t.worker)}</a>`}</div>
+        <div><div class="k">SPEC HASH</div><span title="${t.specHash}">${shortH(t.specHash)}</span></div>
+      </div></div>`;
+  }).join("");
+}
+window.setFilter = (f) => { activeFilter = f; render(); };
+
+async function loadBoard() {
+  const errBox = document.getElementById("errorBox"), statusLine = document.getElementById("statusLine");
+  errBox.style.display = "none"; statusLine.textContent = "Querying Base Mainnet...";
+  const primary = rpcInput.value.trim();
+  const endpoints = [primary, ...RPCS.filter(u => u !== primary)].filter(Boolean);
+  try {
+    const meta = await rpcBatch(endpoints, [
+      { method: "eth_blockNumber", params: [] },
+      { method: "eth_call", params: [{ to: CONTRACT, data: SEL.VERSION }, "latest"] },
+      { method: "eth_call", params: [{ to: CONTRACT, data: SEL.nextTaskId }, "latest"] }
+    ]);
+    const blockHex = meta.results[0], ver = decString(meta.results[1]), nextId = Number(decUint(meta.results[2], 0));
+    document.getElementById("contractMeta").innerHTML = `Contract: <a href="${SCAN}/address/${CONTRACT}" target="_blank" rel="noreferrer">${CONTRACT}</a> | Version: <strong>${ver}</strong>`;
+    const ids = []; for (let i = 1; i < nextId; i++) ids.push(i);
+    if (!ids.length) { cachedTasks = []; render(); statusLine.textContent = `Block #${parseInt(blockHex, 16)} via ${meta.url} (0 tasks)`; return; }
+    const res = await rpcBatch([meta.url, ...endpoints.filter(u => u !== meta.url)], ids.map(id => ({ method: "eth_call", params: [{ to: CONTRACT, data: SEL.getTask + encUint(id) }, blockHex] })));
+    cachedTasks = res.results.map((hex, idx) => {
+      const stIdx = Number(decUint(hex, 7));
+      return { id: ids[idx], poster: decAddr(hex, 0), worker: decAddr(hex, 1), amount: decUint(hex, 2), deadline: decUint(hex, 3), status: STATUS_NAMES[stIdx] || `Status(${stIdx})`, specHash: decB32(hex, 8) };
+    }).sort((a, b) => (a.status === "Open" ? -1 : 1) - (b.status === "Open" ? -1 : 1) || b.id - a.id);
+    statusLine.textContent = `Loaded ${cachedTasks.length} tasks at Base block #${parseInt(blockHex, 16).toLocaleString()} via ${res.url}`;
+    render();
+  } catch (e) { errBox.style.display = "block"; errBox.textContent = `RPC Read Error: ${e.message}`; statusLine.textContent = "Failed to load"; }
+}
+document.getElementById("reloadBtn").onclick = loadBoard;
+loadBoard();
+</script>
+</body>
+</html>
